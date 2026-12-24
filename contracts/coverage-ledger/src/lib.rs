@@ -222,6 +222,8 @@ pub enum LedgerError {
     NoReportToRetract = 19,
     TooManyReportersPerAsset = 20,
     UriTooShort = 20,
+    AliasCycle = 21,
+    AliasMaxDepthExceeded = 22,
 }
 
 #[contractevent]
@@ -394,6 +396,30 @@ fn bump_instance(env: &Env) {
     env.storage()
         .instance()
         .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+}
+
+fn resolve_alias_chain(env: &Env, sac: &Address, max_depth: u32) -> Result<Address, LedgerError> {
+    let mut current = sac.clone();
+    let mut visited: Vec<Address> = Vec::new(env);
+    for _ in 0..max_depth {
+        let alias = read_persistent::<Address>(env, &DataKey::Alias(current.clone()));
+        match alias {
+            Some(a) => {
+                // Check for cycle: if the alias points to an already-visited address
+                if visited.contains(&a) || a == current {
+                    return Err(LedgerError::AliasCycle);
+                }
+                visited.push_back(current.clone());
+                current = a;
+            }
+            None => {
+                // No alias found: we've reached the canonical asset
+                return Ok(current);
+            }
+        }
+    }
+    // Exceeded max depth without resolving to a canonical asset
+    Err(LedgerError::AliasMaxDepthExceeded)
 }
 
 fn pending(env: &Env) -> Option<PendingUpgrade> {
@@ -1813,8 +1839,10 @@ impl CoverageLedger {
     /// answers and must not collapse into each other. If `asset` has a
     /// registered alias its successor is used, as `coverage` does.
     pub fn last_updated(env: Env, asset: Address) -> Option<u64> {
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(asset.clone()))
-            .unwrap_or_else(|| asset.clone());
+        let resolved = match resolve_alias_chain(&env, &asset, 15) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let key = DataKey::Asset(resolved.clone());
         // Existence only: the answer does not depend on the asset record, so
         // the record is not deserialised.
@@ -1866,9 +1894,13 @@ impl CoverageLedger {
 
     /// Latest supply against the freshest report at `min_tier` or stronger.
     /// If `sac` has a registered alias its successor is used transparently
-    /// (at most one hop — the successor's own alias, if any, is not followed).    pub fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage> {
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(sac.clone()))
-            .unwrap_or_else(|| sac.clone());
+    /// If `sac` has a registered alias, its full alias chain is followed
+    /// transparently to the canonical asset.
+    pub fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage> {
+        let resolved = match resolve_alias_chain(&env, &sac, 15) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let supply = effective_supply(&env, &resolved)?;
         let report = best_report(&env, &resolved, min_tier)?;
         Some(Coverage {
@@ -2026,8 +2058,10 @@ impl CoverageLedger {
         if as_of_ledger > current_ledger {
             return None;
         }
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(asset.clone()))
-            .unwrap_or_else(|| asset.clone());
+        let resolved = match resolve_alias_chain(&env, &asset, 15) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let supply = posted_supply_at_ledger(&env, &resolved, as_of_ledger)?;
         let report = best_report_at_ledger(&env, &resolved, Tier::Transcribed, as_of_ledger)?;
         let supply_posted =
@@ -2067,7 +2101,10 @@ impl CoverageLedger {
         if as_of_ledger > env.ledger().sequence() {
             panic_with_error!(&env, LedgerError::FutureLedger);
         }
-        let resolved = peek::<Address>(&env, &DataKey::Alias(sac.clone())).unwrap_or(sac);
+        let resolved = match resolve_alias_chain(&env, &sac, 15) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let supply = posted_supply_at_ledger(&env, &resolved, as_of_ledger, true)?;
         let report = best_report_as_of(&env, &resolved, Tier::Transcribed, as_of_ledger, true)?;
         Some(coverage_of(&supply, &report))
