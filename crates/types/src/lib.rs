@@ -394,7 +394,7 @@ pub trait CoverageLedgerInterface {
         min_bps: u32,
         max_age: u64,
         min_tier: Tier,
-    ) -> CoverageStatus;}
+    ) -> CoverageStatus;
 }
 
 #[cfg(test)]

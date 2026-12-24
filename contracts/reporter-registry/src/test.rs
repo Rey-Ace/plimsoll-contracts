@@ -1,3 +1,93 @@
+#[test]
+    fn transfer_identity_happy_path() {
+        let (env, admin, client) = setup();
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        // Register the source reporter with role and name
+        client.set_reporter(&from, &Role::Auditor, &String::from_str(&env, "Source Auditor"));
+        // Set up stake and score on source
+        let stake_key = DataKey::Stake(from.clone());
+        env.storage().persistent().set(&stake_key, &1000i128);
+        let score_key = DataKey::Score(from.clone());
+        env.storage().persistent().set(&score_key, &42i32);
+        // Target must not be registered initially
+        assert!(client.role_of(&to).is_none(), "target should not be registered initially");
+        // Transfer identity - this will panic if source not registered, etc.
+        // For the happy path, source is registered and target is not
+        client.transfer_identity(&from, &to);
+        // Source should no longer be registered
+        assert!(client.role_of(&from).is_none(), "source should not be registered after transfer");
+        // Target should now be registered with same role and name
+        let target_info = client.get_reporter(&to).unwrap();
+        assert_eq!(target_info.role, Role::Auditor);
+        assert_eq!(target_info.name, String::from_str(&env, "Source Auditor"));
+        assert_eq!(target_info.added_at, 1_700_000_000);
+        // Stake should have been transferred
+        let stake = env.storage().persistent().get::<_, i128>(&DataKey::Stake(to.clone())).unwrap();
+        assert_eq!(stake, 1000);
+        // Score should have been transferred
+        let score = env.storage().persistent().get::<_, i32>(&DataKey::Score(to.clone())).unwrap();
+        assert_eq!(score, 42);
+        // Index should have target but not source
+        let all_reporters = client.reporters(0, 10);
+        assert!(!all_reporters.contains(&from), "source should not be in index");
+        assert!(all_reporters.contains(&to), "target should be in index");
+    }
+
+    #[test]
+    #[should_panic(expected = RegistryError::ReporterNotFound)]
+    fn transfer_identity_unregistered_source_panics() {
+        let (env, admin, client) = setup();
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        // Source is not registered - should panic
+        client.transfer_identity(&from, &to);
+    }
+
+    #[test]
+    #[should_panic(expected = RegistryError::InvalidConfirmWindow)]
+    fn transfer_identity_self_transfer_panics() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        client.set_reporter(&addr, &Role::Auditor, &String::from_str(&env, "Self Test"));
+        // Try to transfer to itself - should panic
+        client.transfer_identity(&addr, &addr);
+    }
+
+    #[test]
+    #[should_panic(expected = RegistryError::TransferToAlreadyRegisteredReporter)]
+    fn transfer_identity_target_already_registered_panics() {
+        let (env, admin, client) = setup();
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        client.set_reporter(&from, &Role::Auditor, &String::from_str(&env, "Source Auditor"));
+        // Register target first
+        client.set_reporter(&to, &Role::Auditor, &String::from_str(&env, "Target Auditor"));
+        // Try to transfer to already registered address - should panic
+        client.transfer_identity(&from, &to);
+    }
+
+    #[test]
+    fn transfer_identity_post_transfer_behavior() {
+        let (env, admin, client) = setup();
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        // Register source and set stake
+        client.set_reporter(&from, &Role::Auditor, &String::from_str(&env, "Source Auditor"));
+        let stake_key = DataKey::Stake(from.clone());
+        env.storage().persistent().set(&stake_key, &500i128);
+        // Transfer identity
+        client.transfer_identity(&from, &to);
+        // Source should no longer be able to act as reporter
+        assert!(client.role_of(&from).is_none(), "source should not be registered after transfer");
+        // Target can now act as reporter
+        client.set_reporter(&to, &Role::Auditor, &String::from_str(&env, "Transferred Auditor"));
+        let target_info = client.get_reporter(&to).unwrap();
+        assert_eq!(target_info.name, String::from_str(&env, "Transferred Auditor"));
+        // Stake should be on target
+        let stake = env.storage().persistent().get::<_, i128>(&DataKey::Stake(to.clone())).unwrap();
+        assert_eq!(stake, 500);
+    }
 extern crate std;
 
 use super::*;
@@ -1564,4 +1654,6 @@ fn reporter_count_ignores_an_index_entry_with_no_registration() {
     });
 
     assert_eq!(client.reporter_count(), 0);
-}
+
+
+    #[test]

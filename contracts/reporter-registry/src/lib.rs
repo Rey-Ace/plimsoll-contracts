@@ -126,6 +126,7 @@ pub enum RegistryError {
     InsufficientStake = 5,
     InvalidStakeAmount = 6,
     ReporterAlreadyRegistered = 7,
+    TransferToAlreadyRegisteredReporter = 8,
 
     InvalidMetadata = 5,
     InvalidQuorum = 6,
@@ -214,6 +215,16 @@ pub struct ReporterMetadataUpdated {
 pub struct ReporterRevoked {
     #[topic]
     pub reporter: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReporterIdentityTransferred {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub stake: i128,
 }
 
 #[contractevent]
@@ -1041,6 +1052,77 @@ impl ReporterRegistry {
         admin(&env).require_auth();
         require_registered(&env, &reporter);
         deregister_one(&env, reporter);
+    }
+
+    /// Transfer a reporter's identity (stake, score, and index position) to a new address.
+    ///
+    /// The source reporter must be registered and must authorise the call.
+    /// The target address must not already be a registered reporter.
+    ///
+    /// # Arguments
+    /// * `to` - the address to transfer the identity to
+    ///
+    /// # Errors
+    /// * [`RegistryError::ReporterNotFound`] when `from` is not registered
+    /// * [`RegistryError::InvalidConfirmWindow`] when `from` == `to`
+    /// * [`RegistryError::TransferToAlreadyRegisteredReporter`] when `to` is already registered
+    ///
+    /// # Events
+    /// * [`ReporterIdentityTransferred`] on success
+    pub fn transfer_identity(env: Env, from: Address, to: Address) {
+        // Source must be registered
+        let from_key = DataKey::Reporter(from.clone());
+        if !env.storage().persistent().has(&from_key) {
+            panic_with_error!(&env, RegistryError::ReporterNotFound);
+        }
+        // Cannot transfer to the same address
+        if from == to {
+            panic_with_error!(&env, RegistryError::InvalidConfirmWindow);
+        }
+        // Target must not already be registered
+        let to_key = DataKey::Reporter(to.clone());
+        if env.storage().persistent().has(&to_key) {
+            panic_with_error!(&env, RegistryError::TransferToAlreadyRegisteredReporter);
+        }
+        // Get source stake
+        let from_stake_key = DataKey::Stake(from.clone());
+        let stake = env.storage().persistent().get::<_, i128>(&from_stake_key).unwrap_or(0);
+        // Get source score
+        let from_score_key = DataKey::Score(from.clone());
+        let score = env.storage().persistent().get::<_, i32>(&from_score_key).unwrap_or(0);
+        // Get source added_at
+        let from_info_key = DataKey::Reporter(from.clone());
+        let from_info: ReporterInfo = env.storage().persistent().get::<_, ReporterInfo>(&from_info_key).unwrap();
+        let added_at = from_info.added_at;
+        let role = from_info.role;
+        let name = from_info.name.clone();
+        // Remove source entries
+        env.storage().persistent().remove(&from_key);
+        env.storage().persistent().remove(&from_stake_key);
+        env.storage().persistent().remove(&from_score_key);
+        // Write target entries
+        let to_info = ReporterInfo {
+            role,
+            name: name.clone(),
+            added_at,
+        };
+        env.storage().persistent().set(&to_key, &to_info);
+        env.storage().persistent().set(&DataKey::Stake(to.clone()), &stake);
+        env.storage().persistent().set(&DataKey::Score(to.clone()), &score);
+        // Update index: remove from source, add to target
+        index_remove(&env, &from);
+        let mut new_index = read_index(&env);
+        if !new_index.contains(&to) {
+            new_index.push_back(to.clone());
+            write_index(&env, &new_index);
+        }
+        bump_instance(&env);
+        ReporterIdentityTransferred {
+            from,
+            to,
+            stake,
+        }
+        .publish(&env);
     }
 
     /// Revoke every reporter in `addresses` that is currently registered.
