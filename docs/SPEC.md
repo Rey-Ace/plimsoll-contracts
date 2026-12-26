@@ -633,7 +633,8 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `enable_native_supply(sac, token: Address)` | admin | `()` | `AssetNotListed` | `native_supply_enabled {sac} token` |
 | `native_supply_token(sac)` | — | `Option<Address>` | — | — |
 | `alias_asset(old: Address, new: Address)` | admin | `()` | `AssetNotListed` (either SAC unlisted), `SelfAlias` | `asset_aliased {old, new}` |
-| `get_alias(asset: Address)` | — | `Option<Address>` | — | — || `registry()` / `admin()` | — | `Address` | — | — |
+| `get_alias(asset: Address)` | — | `Option<Address>` | — | — |
+| `canonical_asset(asset: Address)` | — | `Address` | `AliasCycle`, `AliasMaxDepthExceeded` | — || `registry()` / `admin()` | — | `Address` | — | — |
 | `is_covered(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `CoverageStatus` | — | — |
 | `set_ttl_grace(admin: Address, grace_ledgers: u32)` | admin | `()` | — | `ttl_grace_updated grace_ledgers` |
 | `ttl_grace()` | — | `u32` | — | — |
@@ -857,17 +858,23 @@ both addresses, and confirms `digest` matches the domain-separated SHA-256 hash.
   `FutureLedger` for a ledger that has not closed. It writes nothing and
   extends no TTL, so it can be simulated freely; like `is_covered_at` it uses
   the posted snapshot rather than a native supply token, and it follows a
-  registered alias at most one hop.
+  registered alias chain to the canonical asset.
 - `alias_asset(old, new)` creates or replaces the alias mapping `old → new`.
   Both `old` and `new` must be listed assets; `old == new` is rejected with
-  `SelfAlias`. Only one alias hop is ever followed: `is_covered(old, ...)` and
-  `coverage(old, ...)` resolve to `new`, but if `new` itself has an alias it is
-  ignored (no chaining). The admin may call `alias_asset` a second time with the
+  `SelfAlias`. Alias chains are followed transitively: `is_covered(old, ...)`
+  and `coverage(old, ...)` resolve `old` through `new` and any further alias to
+  the canonical asset, up to `ALIAS_MAX_DEPTH = 15` hops. A chain that revisits
+  an asset or runs past that ceiling resolves to nothing, and those views then
+  report no coverage. The admin may call `alias_asset` a second time with the
   same `old` to point it at a different successor, or to `old` itself (which
   would be rejected with `SelfAlias`; to remove an alias, use a new listing for
   `old`).
-- `get_alias(asset)` returns the successor address if one has been registered,
+- `get_alias(asset)` returns the next hop's address if one has been registered,
   or `None`.
+- `canonical_asset(asset)` follows the whole alias chain and returns the asset
+  the coverage views actually read, or `asset` itself when it has no alias. It
+  traps with `AliasCycle` on a loop and `AliasMaxDepthExceeded` on a chain
+  longer than the ceiling, so clients can tell a broken chain from no coverage.
 
 Errors (`LedgerError`): `NotAStellarAsset = 1`, `AlreadyListed = 2`,
 `AssetNotListed = 3`, `NotSupplyPoster = 4`, `NotReporter = 5`,
@@ -878,7 +885,8 @@ Errors (`LedgerError`): `NotAStellarAsset = 1`, `AlreadyListed = 2`,
 `AlreadyDisputed = 17`, `DisputeNotFound = 18`, `SelfAlias = 19`,
 `Paused = 20`, `InsufficientStake = 21`, `LedgerTooOld = 22`,
 `NoReportToRetract = 23`, `TooManyReportersPerAsset = 24`,
-`UriTooShort = 25`, `InvalidHash = 26`.
+`UriTooShort = 25`, `InvalidHash = 26`, `AliasCycle = 27`,
+`AliasMaxDepthExceeded = 28`.
 Causes, remedies and the order they are checked in: [ERRORS.md](ERRORS.md#ledgererror).
 
 ### Emergency pause

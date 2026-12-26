@@ -135,6 +135,8 @@ entries today: every code below is covered.
 | 24 | | [`TooManyReportersPerAsset`](#24-toomanyreportersperasset) | |
 | 25 | | [`UriTooShort`](#25-uritoshort) | |
 | 26 | | [`InvalidHash`](#26-invalidhash) | |
+| 27 | | [`AliasCycle`](#27-aliascycle) | |
+| 28 | | [`AliasMaxDepthExceeded`](#28-aliasmaxdepthexceeded) | |
 
 ## RegistryError
 
@@ -516,6 +518,24 @@ when several apply the caller sees the first:
   indicates an uncomputed hash and produces an unverifiable record.
 - **Remedy:** Compute the SHA-256 digest of the off-chain breakdown or
   attestation document and pass the non-zero 32-byte hash.
+
+### 27 `AliasCycle`
+
+- **Raised by:** `canonical_asset`.
+- **Cause:** The asset's alias chain revisits an asset it has already passed
+  through, so it never reaches a canonical asset. `alias_asset` only rejects
+  `old == new`, so an admin can build a longer loop across several calls.
+- **Remedy:** Re-point one of the aliases in the loop with `alias_asset` so
+  the chain terminates. Until then the coverage views report no coverage for
+  every asset on the loop.
+
+### 28 `AliasMaxDepthExceeded`
+
+- **Raised by:** `canonical_asset`.
+- **Cause:** The alias chain is longer than `ALIAS_MAX_DEPTH` (15) hops, the
+  ceiling that bounds how many storage reads one coverage query may make.
+- **Remedy:** Collapse the chain by pointing the early aliases straight at the
+  canonical asset.
 
 ## VaultError
 
