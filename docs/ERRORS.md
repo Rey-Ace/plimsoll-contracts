@@ -134,8 +134,9 @@ entries today: every code below is covered.
 | 23 | | [`NoReportToRetract`](#23-noreporttoretract) | |
 | 24 | | [`TooManyReportersPerAsset`](#24-toomanyreportersperasset) | |
 | 25 | | [`UriTooShort`](#25-uritoshort) | |
-| 26 | | [`AliasCycle`](#26-aliascycle) | |
-| 27 | | [`AliasMaxDepthExceeded`](#27-aliasmaxdepthexceeded) | |
+| 26 | | [`InvalidHash`](#26-invalidhash) | |
+| 27 | | [`AliasCycle`](#27-aliascycle) | |
+| 28 | | [`AliasMaxDepthExceeded`](#28-aliasmaxdepthexceeded) | |
 
 ## RegistryError
 
@@ -280,14 +281,10 @@ when several apply the caller sees the first:
 | --- | --- |
 | `list_asset` | `NotAStellarAsset` (not a SAC), `AlreadyListed`, `NotAStellarAsset` (SAC name has no issuer) |
 | `post_supply` | auth, `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `FutureLedger`, `StaleLedger` |
-| `post_reserve` | auth, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` |
-
-| `post_supply` | auth, `Paused`, `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `StaleLedger` |
-| `post_supply` | auth, `Paused`, `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `LedgerTooOld`, `StaleLedger` |
-| `post_reserve` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters`, `TooManyReportersPerAsset` |
+| `post_supply` | auth, `Paused`, `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `InvalidHash`, `FutureLedger`, `LedgerTooOld`, `StaleLedger` |
+| `post_reserve` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidHash`, `InvalidUri`, `UriTooShort`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters`, `TooManyReportersPerAsset` |
 | `is_covered_at` | `FutureLedger`, `Paused` |
 | `get_coverage_snapshot` | `FutureLedger` |
-| `post_reserve` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `UriTooShort`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` |
 | `set_min_doc_uri_len` | auth, `InvalidUri` (above `MAX_URI_LEN`) |
 | `retract_reserve` | auth, `AssetNotListed`, `NotReporter`, `NoReportToRetract` |
 | `enable_native_supply` | auth, `AssetNotListed` |
@@ -513,6 +510,32 @@ when several apply the caller sees the first:
   `set_min_doc_uri_len` (`0` disables it, and an empty URI is then still
   `InvalidUri`). `doc_hash` is what proves the content, so a stable, short
   link is fine.
+
+### 26 `InvalidHash`
+
+- **Raised by:** `post_supply`, `post_reserve`.
+- **Cause:** `breakdown_hash` or `doc_hash` is all zeros (`[0u8; 32]`), which
+  indicates an uncomputed hash and produces an unverifiable record.
+- **Remedy:** Compute the SHA-256 digest of the off-chain breakdown or
+  attestation document and pass the non-zero 32-byte hash.
+
+### 27 `AliasCycle`
+
+- **Raised by:** `canonical_asset`.
+- **Cause:** The asset's alias chain revisits an asset it has already passed
+  through, so it never reaches a canonical asset. `alias_asset` only rejects
+  `old == new`, so an admin can build a longer loop across several calls.
+- **Remedy:** Re-point one of the aliases in the loop with `alias_asset` so
+  the chain terminates. Until then the coverage views report no coverage for
+  every asset on the loop.
+
+### 28 `AliasMaxDepthExceeded`
+
+- **Raised by:** `canonical_asset`.
+- **Cause:** The alias chain is longer than `ALIAS_MAX_DEPTH` (15) hops, the
+  ceiling that bounds how many storage reads one coverage query may make.
+- **Remedy:** Collapse the chain by pointing the early aliases straight at the
+  canonical asset.
 
 ## VaultError
 
