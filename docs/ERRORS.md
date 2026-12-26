@@ -121,16 +121,21 @@ entries today: every code below is covered.
 | 11 | | [`InvalidUri`](#11-invaliduri) | |
 | 12 | | [`ImplausibleAmount`](#12-implausibleamount) | |
 | 13 | | [`TooManyReporters`](#13-toomanyreporters) | |
-| 16 | | [`InsufficientStake`](#16-insufficientstake) | |
 
 | 14 | | [`UpgradeNotProposed`](#14-upgradenotproposed) | |
 | 15 | | [`UpgradeDelayNotElapsed`](#15-upgradedelaynotelapsed) | |
-| 16 | | [`SelfAlias`](#16-selfalias) | |
-| 17 | | [`Paused`](#17-paused) | |
-| 18 | | [`LedgerTooOld`](#18-ledgertooold) | |
-| 19 | | [`NoReportToRetract`](#19-noreporttoretract) | |
-| 20 | | [`TooManyReportersPerAsset`](#20-toomanyreportersperasset) | |
-| 20 | | [`UriTooShort`](#20-uritoshort) | |
+| 16 | | [`NotAWatcher`](#16-notawatcher) | |
+| 17 | | [`AlreadyDisputed`](#17-alreadydisputed) | |
+| 18 | | [`DisputeNotFound`](#18-disputenotfound) | |
+| 19 | | [`SelfAlias`](#19-selfalias) | |
+| 20 | | [`Paused`](#20-paused) | |
+| 21 | | [`InsufficientStake`](#21-insufficientstake) | |
+| 22 | | [`LedgerTooOld`](#22-ledgertooold) | |
+| 23 | | [`NoReportToRetract`](#23-noreporttoretract) | |
+| 24 | | [`TooManyReportersPerAsset`](#24-toomanyreportersperasset) | |
+| 25 | | [`UriTooShort`](#25-uritoshort) | |
+| 26 | | [`AliasCycle`](#26-aliascycle) | |
+| 27 | | [`AliasMaxDepthExceeded`](#27-aliasmaxdepthexceeded) | |
 
 ## RegistryError
 
