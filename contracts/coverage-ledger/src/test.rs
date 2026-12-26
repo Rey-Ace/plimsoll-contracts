@@ -1265,7 +1265,7 @@ fn alias_asset_requires_admin_auth() {
 }
 
 #[test]
-fn alias_follows_at_most_one_hop() {
+fn alias_follows_the_whole_chain() {
     let f = listed();
     let mid = second_sac(&f);
     let handle = f
@@ -1286,18 +1286,67 @@ fn alias_follows_at_most_one_hop() {
         &uri(&f.env),
     );
 
-    // Chain: sac → mid → end (but only one hop is followed).
+    // Chain: sac → mid → end, followed the whole way.
     f.ledger.alias_asset(&f.sac, &mid);
     f.ledger.alias_asset(&mid, &end);
 
-    // is_covered(sac) follows sac→mid but NOT mid→end, so it sees no data.
-    assert!(!f
+    assert_eq!(f.ledger.canonical_asset(&f.sac), end);
+    assert_eq!(f.ledger.canonical_asset(&mid), end);
+    assert_eq!(f.ledger.canonical_asset(&end), end);
+
+    // Both ends of the chain resolve to `end`, where the data lives.
+    assert!(f
         .ledger
         .is_covered(&f.sac, &10_000, &86_400, &Tier::Transcribed));
-    // is_covered(mid) follows mid→end and correctly sees the data.
     assert!(f
         .ledger
         .is_covered(&mid, &10_000, &86_400, &Tier::Transcribed));
+    assert!(f.ledger.coverage(&f.sac, &Tier::Transcribed).is_some());
+}
+
+#[test]
+fn alias_cycle_is_reported_and_reads_no_coverage() {
+    let f = listed();
+    let mid = second_sac(&f);
+
+    // sac → mid → sac is a loop; neither end resolves.
+    f.ledger.alias_asset(&f.sac, &mid);
+    f.ledger.alias_asset(&mid, &f.sac);
+
+    assert_eq!(
+        f.ledger.try_canonical_asset(&f.sac),
+        Err(Ok(LedgerError::AliasCycle.into()))
+    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &86_400, &Tier::Transcribed));
+    assert!(f.ledger.coverage(&f.sac, &Tier::Transcribed).is_none());
+}
+
+#[test]
+fn alias_chain_longer_than_the_ceiling_is_rejected() {
+    let f = listed();
+
+    // A straight chain of ALIAS_MAX_DEPTH + 2 assets never reaches a
+    // canonical asset within the hop ceiling.
+    let mut prev = f.sac.clone();
+    for _ in 0..(ALIAS_MAX_DEPTH + 2) {
+        let handle = f
+            .env
+            .register_stellar_asset_contract_v2(Address::generate(&f.env));
+        let next = handle.address();
+        f.ledger.list_asset(&next, &None);
+        f.ledger.alias_asset(&prev, &next);
+        prev = next;
+    }
+
+    assert_eq!(
+        f.ledger.try_canonical_asset(&f.sac),
+        Err(Ok(LedgerError::AliasMaxDepthExceeded.into()))
+    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &86_400, &Tier::Transcribed));
 }
 
 // ---- one report per reporter (#26) ---------------------------------------
@@ -2512,7 +2561,9 @@ fn recent_reports_capped_at_50() {
             &f.sac,
             &UNIT,
             &(T0 + i),
-            &hash(&f.env, (i % 255) as u8),
+            // +1 so i == 0 does not produce the all-zero hash, which
+            // post_reserve now rejects.
+            &hash(&f.env, (i % 254 + 1) as u8),
             &uri(&f.env),
         );
     }
@@ -4972,4 +5023,65 @@ fn report_page_returns_only_real_continuations() {
     let past_end = f.ledger.report_page(&Some((u32::MAX, 0)), &1);
     assert!(past_end.0.is_empty());
     assert_eq!(past_end.1, None);
+}
+
+// ---- all-zero hash rejection (#23) ----------------------------------------
+
+#[test]
+fn post_supply_rejects_all_zero_breakdown_hash() {
+    let f = listed();
+    let zero_hash = BytesN::from_array(&f.env, &[0u8; 32]);
+    let res = f
+        .ledger
+        .try_post_supply(&f.poster, &f.sac, &(100 * UNIT), &1_000, &zero_hash);
+    assert_eq!(res, Err(Ok(LedgerError::InvalidHash.into())));
+    assert_eq!(f.ledger.get_supply(&f.sac), None);
+}
+
+#[test]
+fn post_reserve_rejects_all_zero_doc_hash() {
+    let f = listed();
+    let zero_hash = BytesN::from_array(&f.env, &[0u8; 32]);
+    let res = f.ledger.try_post_reserve(
+        &f.auditor,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &zero_hash,
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::InvalidHash.into())));
+    assert_eq!(f.ledger.get_report(&f.sac, &Tier::AuditorSigned), None);
+}
+
+#[test]
+fn non_zero_hashes_with_single_set_byte_are_accepted() {
+    let f = listed();
+    let mut bytes = [0u8; 32];
+    bytes[31] = 1;
+    let non_zero = BytesN::from_array(&f.env, &bytes);
+
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &1_000, &non_zero);
+    assert_eq!(
+        f.ledger.get_supply(&f.sac).unwrap().breakdown_hash,
+        non_zero
+    );
+
+    let tier = f.ledger.post_reserve(
+        &f.auditor,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &non_zero,
+        &uri(&f.env),
+    );
+    assert_eq!(tier, Tier::AuditorSigned);
+    assert_eq!(
+        f.ledger
+            .get_report(&f.sac, &Tier::AuditorSigned)
+            .unwrap()
+            .doc_hash,
+        non_zero
+    );
 }

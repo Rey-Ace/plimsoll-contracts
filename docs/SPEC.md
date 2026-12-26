@@ -58,6 +58,8 @@ it exists to show the integration in about 100 lines.
 | `CoveredInfo` | struct | `bps: u32` |
 | `StaleInfo` | struct | `last_bps: u32`, `age_ledgers: u32` |
 | `CoverageStatus` | enum | `Covered(CoveredInfo)`, `Stale(StaleInfo)`, `Uncovered`, `Paused` |
+| `Category` | `u32` enum | `General = 1`, `Auditor = 2`, `Transcriber = 3`, `SupplyPoster = 4`: the tag category of a reporter |
+| `CoverageCertification` | struct | `sac: Address`, `min_bps: u32`, `max_age: u64`, `min_tier: Tier`, `bps: u32`, `certified_at: u64`, `expires_at: u64`, `digest: BytesN<32>` |
 
 `ReserveReport.protocol_version` is `PROTOCOL_VERSION` (currently `1`) at the
 moment the report was stored. It is raised when the rules a report is accepted
@@ -72,6 +74,23 @@ so `1_0000000` is one unit). No floats anywhere. Coverage is basis points:
 `0` bps. Positive results saturate at `u32::MAX`, including when
 `reserves * 10_000` would overflow `i128`. When supply is zero or negative,
 `bps = u32::MAX` (nothing is owed, so nothing is uncovered).
+
+Shared helpers and constants in `plimsoll-types`:
+
+- `grace_seconds(grace_ledgers: u32) -> u64` converts a TTL grace window in
+  ledgers to seconds (`grace_ledgers * SECONDS_PER_LEDGER`, saturating).
+  `DEFAULT_GRACE_LEDGERS = DAY_IN_LEDGERS` is the suggested default window.
+  During the grace window, figures past `max_age` read as stale rather than
+  uncovered; `coverage_status` reports that as `Stale`, while `is_covered`
+  stays a plain `bool`.
+- `Category::for_role(role: Role) -> Category` maps a role to its default
+  category tag (`Auditor`, `Transcriber`, `SupplyPoster`, otherwise
+  `General`). `MAX_REPORTER_TAGS = 5` is the shared cap on the self-assigned
+  `Symbol` tags a reporter may hold.
+- `CoverageCertification` records that an asset met a coverage policy at
+  `certified_at` and stays valid through `expires_at`. Its `digest` binds the
+  figures the ratio came from. `is_valid(now)` is true while
+  `now <= expires_at` and `bps >= min_bps`.
 
 ## Time-locked upgrades
 
@@ -487,10 +506,17 @@ Causes and remedies: [ERRORS.md](ERRORS.md#registryerror).
 ### Reporter expiry (issue #92)
 
 An admin may set a Unix-timestamp expiry on any registered reporter with
-`set_expiry`. The view `is_reporter_active` returns `false` once
+`set_expiry`, granting a time-limited (trial) approval. The view
+`is_reporter_active` returns `false` once
 `env.ledger().timestamp() >= expires_at`; the comparison is always against the
 **ledger timestamp** (`u64`, Unix seconds), never against the ledger sequence
 number (`u32`). A reporter with no expiry entry is permanently active.
+
+While a reporter is inactive, `role_of` returns `None`, so the reporter cannot
+post supply snapshots or reserve reports and its reserve figures stop counting
+in `coverage`, exactly as if it had been revoked. The underlying `Reporter`
+entry is retained, so renewal via `set_expiry` restores the role without
+re-registration, and `get_reporter` keeps returning the record.
 
 | Key | Storage | Value |
 | --- | --- | --- |
@@ -572,17 +598,14 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | --- | --- | --- | --- | --- |
 | `__constructor(admin: Address, registry: Address)` | — | — | — | — |
 | `list_asset(sac: Address)` | none (permissionless) | `AssetRecord` | `NotAStellarAsset`, `AlreadyListed` | `asset_listed {sac} code, issuer` |
-| `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `FutureLedger`, `StaleLedger` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
+| `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `InvalidHash`, `FutureLedger`, `StaleLedger`, `LedgerTooOld` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
 | `batch_delist(assets: Vec<Address>)` | admin | `()` | — | `asset_delisted {sac}` for each listed asset removed |
-| `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `StaleLedger`, `LedgerTooOld` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
-| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `TooManyReporters`, `TooManyReportersPerAsset` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
-| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
+| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `InvalidHash`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `UriTooShort`, `ImplausibleAmount`, `TooManyReporters`, `TooManyReportersPerAsset` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
 | `set_issuer_delegate(sac: Address, delegate: Option<Address>)` | asset's issuer | `()` | `AssetNotListed` | `issuer_delegate_set {sac} delegate` when `Some`, `issuer_delegate_cleared {sac}` when `None` |
 | `get_issuer_delegate(sac: Address)` | — | `Option<Address>` | — | — |
-| `can_post_report(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` | — |
-| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `UriTooShort`, `ImplausibleAmount`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
+| `can_post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidHash`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` | — |
 | `retract_reserve(reporter: Address, sac: Address)` | reporter | `()` | `AssetNotListed`, `NotReporter`, `NoReportToRetract` | `reserve_retracted {sac, tier} reporter, as_of` |
-| `can_post_report(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` | — |
+| `can_post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` | — |
 | `get_asset(sac)` | — | `Option<AssetRecord>` | — | — |
 | `get_supply(sac)` | — | `Option<SupplySnapshot>` | — | — |
 | `get_report(sac, tier: Tier)` | — | `Option<ReserveReport>` (the freshest report at that tier that counts) | — | — |
@@ -622,7 +645,8 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `enable_native_supply(sac, token: Address)` | admin | `()` | `AssetNotListed` | `native_supply_enabled {sac} token` |
 | `native_supply_token(sac)` | — | `Option<Address>` | — | — |
 | `alias_asset(old: Address, new: Address)` | admin | `()` | `AssetNotListed` (either SAC unlisted), `SelfAlias` | `asset_aliased {old, new}` |
-| `get_alias(asset: Address)` | — | `Option<Address>` | — | — || `registry()` / `admin()` | — | `Address` | — | — |
+| `get_alias(asset: Address)` | — | `Option<Address>` | — | — |
+| `canonical_asset(asset: Address)` | — | `Address` | `AliasCycle`, `AliasMaxDepthExceeded` | — || `registry()` / `admin()` | — | `Address` | — | — |
 | `is_covered(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `CoverageStatus` | — | — |
 | `set_ttl_grace(admin: Address, grace_ledgers: u32)` | admin | `()` | — | `ttl_grace_updated grace_ledgers` |
 | `ttl_grace()` | — | `u32` | — | — |
@@ -846,31 +870,35 @@ both addresses, and confirms `digest` matches the domain-separated SHA-256 hash.
   `FutureLedger` for a ledger that has not closed. It writes nothing and
   extends no TTL, so it can be simulated freely; like `is_covered_at` it uses
   the posted snapshot rather than a native supply token, and it follows a
-  registered alias at most one hop.
+  registered alias chain to the canonical asset.
 - `alias_asset(old, new)` creates or replaces the alias mapping `old → new`.
   Both `old` and `new` must be listed assets; `old == new` is rejected with
-  `SelfAlias`. Only one alias hop is ever followed: `is_covered(old, ...)` and
-  `coverage(old, ...)` resolve to `new`, but if `new` itself has an alias it is
-  ignored (no chaining). The admin may call `alias_asset` a second time with the
+  `SelfAlias`. Alias chains are followed transitively: `is_covered(old, ...)`
+  and `coverage(old, ...)` resolve `old` through `new` and any further alias to
+  the canonical asset, up to `ALIAS_MAX_DEPTH = 15` hops. A chain that revisits
+  an asset or runs past that ceiling resolves to nothing, and those views then
+  report no coverage. The admin may call `alias_asset` a second time with the
   same `old` to point it at a different successor, or to `old` itself (which
   would be rejected with `SelfAlias`; to remove an alias, use a new listing for
   `old`).
-- `get_alias(asset)` returns the successor address if one has been registered,
+- `get_alias(asset)` returns the next hop's address if one has been registered,
   or `None`.
+- `canonical_asset(asset)` follows the whole alias chain and returns the asset
+  the coverage views actually read, or `asset` itself when it has no alias. It
+  traps with `AliasCycle` on a loop and `AliasMaxDepthExceeded` on a chain
+  longer than the ceiling, so clients can tell a broken chain from no coverage.
 
 Errors (`LedgerError`): `NotAStellarAsset = 1`, `AlreadyListed = 2`,
 `AssetNotListed = 3`, `NotSupplyPoster = 4`, `NotReporter = 5`,
 `InvalidAmount = 6`, `FutureLedger = 7`, `StaleLedger = 8`,
 `FutureTimestamp = 9`, `StaleReport = 10`, `InvalidUri = 11`,
 `ImplausibleAmount = 12`, `TooManyReporters = 13`,
-`UpgradeNotProposed = 14`, `UpgradeDelayNotElapsed = 15`,
-`SelfAlias = 16`, `InsufficientStake = 17`.
-
-`ImplausibleAmount = 12`, `TooManyReporters = 13`, `UpgradeNotProposed = 14`,
-`UpgradeDelayNotElapsed = 15`, `SelfAlias = 16`, `Paused = 17`,
-`LedgerTooOld = 18`, `NoReportToRetract = 19`,
-`TooManyReportersPerAsset = 20`.
-`LedgerTooOld = 18`, `NoReportToRetract = 19`, `UriTooShort = 20`.
+`UpgradeNotProposed = 14`, `UpgradeDelayNotElapsed = 15`, `NotAWatcher = 16`,
+`AlreadyDisputed = 17`, `DisputeNotFound = 18`, `SelfAlias = 19`,
+`Paused = 20`, `InsufficientStake = 21`, `LedgerTooOld = 22`,
+`NoReportToRetract = 23`, `TooManyReportersPerAsset = 24`,
+`UriTooShort = 25`, `InvalidHash = 26`, `AliasCycle = 27`,
+`AliasMaxDepthExceeded = 28`.
 Causes, remedies and the order they are checked in: [ERRORS.md](ERRORS.md#ledgererror).
 
 ### Emergency pause
@@ -1254,6 +1282,20 @@ vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
 `InsufficientBalance = 3`, `InvalidDelay = 4`, `NoPendingWithdrawal = 5`,
 `WithdrawalDelayNotElapsed = 6`. Causes and remedies, and the asset-contract
 errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
+
+### Audit log
+
+The vault keeps an append-only log of its mutations in persistent storage. No
+function updates or removes an entry. `AuditEntry` holds `seq` (from 0),
+`action`, `actor`, `amount` (0 when no asset amount applies) and `timestamp`.
+
+Actions: `Initialized`, `ThresholdsUpdated`, `Deposit`, `WithdrawalRequested`,
+`WithdrawalExecuted`, `WithdrawalQueued`, `WithdrawalDelaySet`,
+`AdminProposed`, `AdminTransferred`. A call that fails records nothing.
+
+- `get_audit_log(start: u64, limit: u32) -> Vec<AuditEntry>`: oldest first,
+  at most 50 entries. No auth.
+- `audit_log_count() -> u64`: entries written so far. No auth.
 
 ## User flow → function map
 

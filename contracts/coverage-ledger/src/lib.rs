@@ -46,6 +46,11 @@ pub const MAX_REPORT_AGE_SECS: u64 = 90 * 86_400;
 /// Largest N accepted by `get_recent_reports`.
 pub const MAX_RECENT_REPORTS: u32 = 50;
 
+/// Longest alias chain `coverage` and friends will follow before giving up.
+/// Alias chains are expected to be a hop or two; the ceiling bounds the
+/// storage reads a single call can make.
+pub const ALIAS_MAX_DEPTH: u32 = 15;
+
 /// Default number of ledgers a disputed report is frozen before it is
 /// considered delisted. One day at 5-second close time.
 pub const DEFAULT_DISPUTE_HOLD_LEDGERS: u32 = DAY_IN_LEDGERS;
@@ -149,6 +154,9 @@ pub enum LedgerError {
     NoReportToRetract = 23,
     TooManyReportersPerAsset = 24,
     UriTooShort = 25,
+    InvalidHash = 26,
+    AliasCycle = 27,
+    AliasMaxDepthExceeded = 28,
 }
 
 #[contractevent]
@@ -325,6 +333,30 @@ fn bump_instance(env: &Env) {
         .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
 }
 
+fn resolve_alias_chain(env: &Env, sac: &Address, max_depth: u32) -> Result<Address, LedgerError> {
+    let mut current = sac.clone();
+    let mut visited: Vec<Address> = Vec::new(env);
+    for _ in 0..max_depth {
+        let alias = read_persistent::<Address>(env, &DataKey::Alias(current.clone()));
+        match alias {
+            Some(a) => {
+                // Check for cycle: if the alias points to an already-visited address
+                if visited.contains(&a) || a == current {
+                    return Err(LedgerError::AliasCycle);
+                }
+                visited.push_back(current.clone());
+                current = a;
+            }
+            None => {
+                // No alias found: we've reached the canonical asset
+                return Ok(current);
+            }
+        }
+    }
+    // Exceeded max depth without resolving to a canonical asset
+    Err(LedgerError::AliasMaxDepthExceeded)
+}
+
 fn pending(env: &Env) -> Option<PendingUpgrade> {
     env.storage().instance().get(&DataKey::PendingUpgrade)
 }
@@ -358,6 +390,11 @@ fn require_not_paused(env: &Env) {
     if paused_flag(env) {
         panic_with_error!(env, LedgerError::Paused);
     }
+}
+
+/// Returns `true` when every byte of `hash` is zero (an uncomputed hash).
+fn is_zero_hash(hash: &BytesN<32>) -> bool {
+    hash.to_array() == [0u8; 32]
 }
 
 fn read_persistent<V: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>(
@@ -848,6 +885,7 @@ fn check_figure_and_tier(
     sac: &Address,
     amount: i128,
     as_of: u64,
+    doc_hash: &BytesN<32>,
     doc_uri: &String,
 ) -> Result<Tier, LedgerError> {
     if paused_flag(env) {
@@ -868,6 +906,9 @@ fn check_figure_and_tier(
     };
     if amount < 0 {
         return Err(LedgerError::InvalidAmount);
+    }
+    if is_zero_hash(doc_hash) {
+        return Err(LedgerError::InvalidHash);
     }
     if doc_uri.is_empty() || doc_uri.len() > MAX_URI_LEN {
         return Err(LedgerError::InvalidUri);
@@ -909,9 +950,10 @@ fn validate_post_reserve(
     sac: &Address,
     amount: i128,
     as_of: u64,
+    doc_hash: &BytesN<32>,
     doc_uri: &String,
 ) -> Result<Tier, LedgerError> {
-    let tier = check_figure_and_tier(env, reporter, sac, amount, as_of, doc_uri)?;
+    let tier = check_figure_and_tier(env, reporter, sac, amount, as_of, doc_hash, doc_uri)?;
     let legacy = read_report(env, &DataKey::Report(sac.clone(), tier));
     let mut index = reporters(env, sac, tier);
     if let Some(previous) = legacy.as_ref() {
@@ -1178,6 +1220,7 @@ impl CoverageLedger {
     /// * [`LedgerError::NotSupplyPoster`] when `poster` is not a registered supply-poster
     /// * [`LedgerError::AssetNotListed`] when `sac` has not been listed
     /// * [`LedgerError::InvalidAmount`] when `amount` is negative
+    /// * [`LedgerError::InvalidHash`] when `breakdown_hash` is all zeros
     /// * [`LedgerError::FutureLedger`] when `ledger` is ahead of the current sequence
     /// * [`LedgerError::StaleLedger`] when `ledger` is not strictly after the previous snapshot
     ///
@@ -1204,6 +1247,9 @@ impl CoverageLedger {
         ensure_listed(&env, &sac);
         if amount < 0 {
             panic_with_error!(&env, LedgerError::InvalidAmount);
+        }
+        if is_zero_hash(&breakdown_hash) {
+            panic_with_error!(&env, LedgerError::InvalidHash);
         }
         let current_ledger = env.ledger().sequence();
         if ledger > current_ledger {
@@ -1254,8 +1300,7 @@ impl CoverageLedger {
         doc_hash: BytesN<32>,
         doc_uri: String,
     ) -> Result<(), LedgerError> {
-        let _ = doc_hash;
-        validate_post_reserve(&env, &reporter, &sac, amount, as_of, &doc_uri).map(|_| ())
+        validate_post_reserve(&env, &reporter, &sac, amount, as_of, &doc_hash, &doc_uri).map(|_| ())
     }
 
     /// Record a reserve figure for `sac`. The reporter's identity sets the
@@ -1274,6 +1319,7 @@ impl CoverageLedger {
     /// * [`LedgerError::AssetNotListed`] when `sac` has not been listed
     /// * [`LedgerError::NotReporter`] when `reporter` has no applicable role
     /// * [`LedgerError::InvalidAmount`] when `amount` is negative
+    /// * [`LedgerError::InvalidHash`] when `doc_hash` is all zeros
     /// * [`LedgerError::InvalidUri`] when `doc_uri` is empty or longer than 256 bytes
     /// * [`LedgerError::FutureTimestamp`] when `as_of` is ahead of the current ledger timestamp
     /// * [`LedgerError::ImplausibleAmount`] when the reserve-to-supply ratio is outside the plausible range
@@ -1293,7 +1339,9 @@ impl CoverageLedger {
     ) -> Tier {
         reporter.require_auth();
         require_not_paused(&env);
-        let tier = match check_figure_and_tier(&env, &reporter, &sac, amount, as_of, &doc_uri) {
+        let tier = match check_figure_and_tier(
+            &env, &reporter, &sac, amount, as_of, &doc_hash, &doc_uri,
+        ) {
             Ok(tier) => tier,
             Err(error) => panic_with_error!(&env, error),
         };
@@ -1501,9 +1549,11 @@ impl CoverageLedger {
     /// * `sac` - the listed asset
     /// * `tier` - the report tier to query
     /// Register `new` as the successor of the deprecated asset `old`.
-    /// Both must already be listed. At most one alias hop is ever followed:
-    /// `is_covered(old, ...)` and `coverage(old, ...)` will resolve `old` to
-    /// `new`, but `new`'s own alias (if any) is ignored.
+    /// Both must already be listed. Alias chains are followed transitively:
+    /// `is_covered(old, ...)` and `coverage(old, ...)` resolve `old` through
+    /// `new` and any further alias to the canonical asset, up to
+    /// [`ALIAS_MAX_DEPTH`] hops. A chain that loops or runs longer than that
+    /// resolves to nothing, and those views report no coverage.
     pub fn alias_asset(env: Env, old: Address, new: Address) {
         admin(&env).require_auth();
         if old == new {
@@ -1516,9 +1566,24 @@ impl CoverageLedger {
         AssetAliased { old, new }.publish(&env);
     }
 
-    /// The registered successor of `asset`, if one exists.
+    /// The registered successor of `asset`, if one exists. Only the next hop;
+    /// use [`Self::canonical_asset`] to follow the whole chain.
     pub fn get_alias(env: Env, asset: Address) -> Option<Address> {
         read_persistent(&env, &DataKey::Alias(asset))
+    }
+
+    /// Follow `asset`'s alias chain to the asset the coverage views actually
+    /// read. Returns `asset` itself when it has no alias.
+    ///
+    /// # Errors
+    /// * [`LedgerError::AliasCycle`] when the chain revisits an asset
+    /// * [`LedgerError::AliasMaxDepthExceeded`] when the chain is longer than
+    ///   [`ALIAS_MAX_DEPTH`] hops
+    pub fn canonical_asset(env: Env, asset: Address) -> Address {
+        match resolve_alias_chain(&env, &asset, ALIAS_MAX_DEPTH) {
+            Ok(resolved) => resolved,
+            Err(e) => panic_with_error!(&env, e),
+        }
     }
 
     /// The freshest report at `tier` that still counts.
@@ -1588,8 +1653,10 @@ impl CoverageLedger {
     /// `None` when `reporter` has no counting figure, or when the total is
     /// zero or does not fit in `i128`, so that no share is defined.
     pub fn reporter_contribution_bps(env: Env, sac: Address, reporter: Address) -> Option<u32> {
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(sac.clone()))
-            .unwrap_or_else(|| sac.clone());
+        let resolved = match resolve_alias_chain(&env, &sac, ALIAS_MAX_DEPTH) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let mut latest: Map<Address, ReserveReport> = Map::new(&env);
         for report in Self::get_reports(env.clone(), resolved.clone()).iter() {
             if is_disputed(&env, &resolved, &report) {
@@ -1680,8 +1747,10 @@ impl CoverageLedger {
     /// answers and must not collapse into each other. If `asset` has a
     /// registered alias its successor is used, as `coverage` does.
     pub fn last_updated(env: Env, asset: Address) -> Option<u64> {
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(asset.clone()))
-            .unwrap_or_else(|| asset.clone());
+        let resolved = match resolve_alias_chain(&env, &asset, ALIAS_MAX_DEPTH) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let key = DataKey::Asset(resolved.clone());
         // Existence only: the answer does not depend on the asset record, so
         // the record is not deserialised.
@@ -1733,10 +1802,12 @@ impl CoverageLedger {
 
     /// Latest supply against the freshest report at `min_tier` or stronger.
     /// If `sac` has a registered alias its successor is used transparently
-    /// (at most one hop — the successor's own alias, if any, is not followed).
+    /// transparently, following the full alias chain to the canonical asset.
     pub fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage> {
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(sac.clone()))
-            .unwrap_or_else(|| sac.clone());
+        let resolved = match resolve_alias_chain(&env, &sac, ALIAS_MAX_DEPTH) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let supply = effective_supply(&env, &resolved)?;
         let report = best_report(&env, &resolved, min_tier)?;
         Some(coverage_of(&supply, &report))
@@ -1813,8 +1884,10 @@ impl CoverageLedger {
         if paused_flag(&env) {
             panic_with_error!(&env, LedgerError::Paused);
         }
-        let resolved =
-            read_persistent::<Address>(&env, &DataKey::Alias(sac.clone())).unwrap_or(sac);
+        let resolved = match resolve_alias_chain(&env, &sac, ALIAS_MAX_DEPTH) {
+            Ok(addr) => addr,
+            Err(_) => return false,
+        };
         let supply = match posted_supply_at_ledger(&env, &resolved, as_of_ledger, false) {
             Some(supply) => supply,
             None => return false,
@@ -1855,8 +1928,10 @@ impl CoverageLedger {
         if as_of_ledger > current_ledger {
             return None;
         }
-        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(asset.clone()))
-            .unwrap_or_else(|| asset.clone());
+        let resolved = match resolve_alias_chain(&env, &asset, ALIAS_MAX_DEPTH) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let supply = posted_supply_at_ledger(&env, &resolved, as_of_ledger, false)?;
         let report = best_report_at_ledger(&env, &resolved, Tier::Transcribed, as_of_ledger)?;
         let supply_posted =
@@ -1898,7 +1973,10 @@ impl CoverageLedger {
         if as_of_ledger > env.ledger().sequence() {
             panic_with_error!(&env, LedgerError::FutureLedger);
         }
-        let resolved = peek::<Address>(&env, &DataKey::Alias(sac.clone())).unwrap_or(sac);
+        let resolved = match resolve_alias_chain(&env, &sac, ALIAS_MAX_DEPTH) {
+            Ok(addr) => addr,
+            Err(_) => return None,
+        };
         let supply = posted_supply_at_ledger(&env, &resolved, as_of_ledger, true)?;
         let report = best_report_as_of(&env, &resolved, Tier::Transcribed, as_of_ledger, true)?;
         Some(coverage_of(&supply, &report))
